@@ -2,7 +2,6 @@
 ChromaDB vector store: persistent storage with add, delete, and query operations.
 """
 
-
 import os
 from typing import List, Dict, Any, Tuple
 import chromadb
