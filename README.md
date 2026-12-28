@@ -1,244 +1,379 @@
-# 🔍 RAG Knowledge Base QA System
+# DocMind · Production RAG Knowledge Base
 
-> Hybrid Retrieval · Query Rewriting · Multi-turn Dialogue · Evaluation Loop
+> Hybrid Retrieval · Intent Routing · Long-term Memory · Streaming · Evaluation
 
----
-
-## 🚀 Features
-
-| Module                  | Implementation                              | Description                                                              |
-| ----------------------- | ------------------------------------------- | ------------------------------------------------------------------------ |
-| **Hybrid Retrieval**    | ChromaDB + BM25 + RRF                       | Dense vector search + sparse BM25 → fused via Reciprocal Rank Fusion     |
-| **Query Rewriting**     | LLM-based rewriting + multi-turn completion | Resolves coreference, expands keywords, optional sub-query decomposition |
-| **Multi-turn Dialogue** | Session Manager (LRU)                       | Context truncation, session isolation, concurrent support                |
-| **Evaluation Loop**     | LLM-as-Judge                                | Faithfulness / Answer Relevance / Context Precision / Overall Score      |
-| **Chinese PDF Support** | PyMuPDF + jieba                             | Chinese-friendly parsing, semantic chunking, tokenization                |
-| **Streaming Output**    | SSE / AsyncGenerator                        | Real-time token streaming                                                |
-| **LLM Compatibility**   | Anthropic / OpenAI                          | Supports Claude and any OpenAI-compatible APIs                           |
+A full-stack Retrieval-Augmented Generation system built from scratch and optimized for production. Reduces cold-start from 142 s to 20 s; RAG TTFT from 9.6 s to 7.0 s.
 
 ---
 
-## 📁 Project Structure
+## Architecture Overview
 
 ```
-rag-project/
+┌─────────────────────────────────────────────────────────────────┐
+│  User Query                                                     │
+└────────────────────────┬────────────────────────────────────────┘
+                         │
+         ┌───────────────▼────────────────────────────────┐
+         │  Phase 1: Pre-processing                        │
+         │                                                 │
+         │  Redis: session history (needed for rewriting)  │
+         │        ↓                                        │
+         │  asyncio.gather ─┬─ Redis: user summary         │
+         │                  ├─ ChromaDB: user memories     │
+         │                  └─ QueryAnalyzer (LLM)         │
+         │                       intent + rewritten query  │
+         └────────────┬──────────────┬───────────────────┘
+                      │              │
+               intent=chat     intent=rag
+                      │              │
+              ┌───────▼───┐  ┌───────▼───────────────────────────┐
+              │ Direct LLM│  │  Phase 2: Hybrid Retrieval        │
+              │  ~3s      │  │                                   │
+              └───────────┘  │  asyncio.gather ─┬─ ChromaDB      │
+                             │  (child chunks)  └─ BM25          │
+                             │        ↓                          │
+                             │  RRF Fusion (0.6v + 0.4b, k=60)  │
+                             │        ↓                          │
+                             │  Cross-Encoder Rerank             │
+                             │  (BAAI/bge-reranker-base)         │
+                             │        ↓                          │
+                             │  Score Filter (≥ 0.15)            │
+                             │        ↓                          │
+                             │  Parent Chunk Expansion           │
+                             └───────────────┬───────────────────┘
+                                             │
+                             ┌───────────────▼──────────────────┐
+                             │  Phase 3: Context Assembly        │
+                             │  user_summary + memories + docs   │
+                             └───────────────┬──────────────────┘
+                                             │
+                             ┌───────────────▼──────────────────┐
+                             │  Phase 4: SSE Stream Generation   │
+                             │  meta → token × N → done          │
+                             │  (timing breakdown in done event) │
+                             └───────────────┬──────────────────┘
+                                             │
+                             ┌───────────────▼──────────────────┐
+                             │  Phase 5: Async Post-processing   │
+                             │  save to Redis (7-day TTL)        │
+                             │  every 3 turns  → extract facts   │
+                             │  every 15 turns → compress summary│
+                             └──────────────────────────────────┘
+```
+
+---
+
+## Features
+
+| Module | Implementation | Detail |
+|---|---|---|
+| **Hybrid Retrieval** | ChromaDB + BM25 + RRF | Parallel vector + sparse recall fused via Reciprocal Rank Fusion |
+| **Parent-Child Chunking** | Child 150 chars / Parent 512 chars | Small chunks for precise embedding; large chunks fed to LLM |
+| **Cross-Encoder Reranker** | BAAI/bge-reranker-base | Re-scores RRF candidates on child chunks; sigmoid-activated 0–1 scores |
+| **Intent Routing** | QueryAnalyzer (single LLM call) | JSON output `{intent, rewritten}` — chat queries skip retrieval entirely |
+| **Query Rewriting** | Merged into QueryAnalyzer | Resolves coreference, expands keywords, maintains original language |
+| **Long-term Memory** | ChromaDB `memories` collection | Per-user semantic memory; fact extraction + history compression |
+| **Session Management** | Redis + in-memory fallback | 7-day TTL, 20-turn window, graceful degradation if Redis unavailable |
+| **Streaming Output** | FastAPI SSE + AsyncGenerator | `meta` → `token` × N → `done` (with per-stage timing breakdown) |
+| **Evaluation Loop** | LLM-as-Judge | Faithfulness / Answer Relevance / Context Precision / Overall Score |
+| **Per-stage Timing** | perf_counter instrumentation | recall / rerank / preprocess / TTFT / total visible in UI and logs |
+
+---
+
+## Project Structure
+
+```
+.
 ├── app/
-│   ├── main.py                 # FastAPI entry point
-│   ├── config.py              # Configuration management
+│   ├── main.py                      # FastAPI entry + startup warmup
+│   ├── config.py                    # Pydantic settings (env-driven)
 │   ├── api/
-│   │   ├── chat.py            # Chat API (GET/POST /api/chat)
-│   │   ├── upload.py          # Upload API (POST /api/documents/upload)
-│   │   └── eval.py            # Evaluation API (POST /api/eval)
+│   │   ├── chat.py                  # /chat and /chat/stream endpoints
+│   │   ├── upload.py                # Document ingestion
+│   │   ├── eval.py                  # Answer quality evaluation
+│   │   └── users.py                 # User memory management
 │   ├── core/
-│   │   ├── document_processor.py  # PDF parsing + smart chunking
-│   │   ├── embedder.py            # Sentence-Transformers wrapper
-│   │   ├── vector_store.py        # ChromaDB vector store
-│   │   ├── bm25_store.py          # BM25 + jieba sparse index
-│   │   ├── retriever.py           # RRF hybrid retriever
-│   │   ├── query_rewriter.py      # Query rewriting module
-│   │   ├── llm_client.py          # LLM client (Anthropic/OpenAI)
-│   │   ├── generator.py           # RAG generator
-│   │   ├── evaluator.py           # Evaluation module
-│   │   └── session_manager.py     # Multi-turn session manager
+│   │   ├── query_analyzer.py        # Intent classification + query rewriting (1 LLM call)
+│   │   ├── retriever.py             # HybridRetriever: parallel recall → RRF → rerank → expand
+│   │   ├── rrf.py                   # Reciprocal Rank Fusion algorithm
+│   │   ├── vector_store.py          # ChromaDB wrapper (singleton)
+│   │   ├── bm25_store.py            # BM25 + jieba sparse index
+│   │   ├── reranker.py              # CrossEncoder reranker (singleton)
+│   │   ├── parent_store.py          # Parent chunk KV store (JSON-backed)
+│   │   ├── embedder.py              # SentenceTransformer wrapper (singleton)
+│   │   ├── generator.py             # RAG context assembly + streaming generation
+│   │   ├── memory_store.py          # Long-term user memory (ChromaDB, singleton)
+│   │   ├── memory_manager.py        # Async fact extraction + history compression
+│   │   ├── redis_session_manager.py # Redis session store with in-memory fallback
+│   │   ├── document_processor.py    # PDF parsing + parent-child chunking
+│   │   ├── llm_client.py            # OpenAI-compatible LLM client
+│   │   └── evaluator.py             # LLM-as-Judge evaluator
 │   └── models/
-│       └── schemas.py             # Pydantic schemas
+│       └── schemas.py               # Pydantic request/response schemas
 ├── frontend/
-│   └── index.html                # Built-in frontend UI
-├── Dockerfile
-├── docker-compose.yml
-├── requirements.txt
-├── .env.example
-└── README.md
+│   └── index.html                   # Single-file ChatGPT-style UI
+├── docs/
+│   ├── rag-optimization-zh.md       # Optimization case study (Chinese)
+│   └── rag-optimization-en.md       # Optimization case study (English)
+├── tests/
+├── scripts/
+├── Dockerfile                       # Models baked in at build time
+├── docker-compose.yml               # app + redis services
+└── requirements.txt
 ```
 
 ---
 
-## ⚡ Quick Start
+## Quick Start
 
-### Option 1: Docker Deployment (Recommended)
+### Prerequisites
 
-**1. Clone & Setup**
+- Docker & Docker Compose
+- OpenAI API key (or any OpenAI-compatible endpoint)
+
+### 1. Clone & Configure
 
 ```bash
 git clone <repo-url>
 cd rag-project
-
 cp .env.example .env
 ```
 
-**2. Configure `.env`**
+Edit `.env`:
 
 ```env
-# Choose LLM provider
-LLM_PROVIDER=anthropic
-ANTHROPIC_API_KEY=sk-ant-xxxxxxxx
-
-# Or use OpenAI
-# LLM_PROVIDER=openai
-# OPENAI_API_KEY=sk-xxxxxxxx
-# LLM_MODEL=gpt-4o
+OPENAI_API_KEY=sk-xxxxxxxx
+OPENAI_BASE_URL=https://api.openai.com/v1   # or your proxy
+LLM_MODEL=gpt-4o-mini
 ```
 
-**3. Build & Run**
+### 2. Build & Run
 
 ```bash
 docker compose up -d --build
-
-# View logs
-docker compose logs -f rag-app
 ```
 
-**4. Access Services**
+> First build downloads embedding + reranker models (~600 MB). Subsequent starts take ~20 s.
 
-* Frontend UI: [http://localhost:8000](http://localhost:8000)
-* API Docs: [http://localhost:8000/docs](http://localhost:8000/docs)
-* Health Check: [http://localhost:8000/api/health](http://localhost:8000/api/health)
+### 3. Access
+
+| Service | URL |
+|---|---|
+| Frontend UI | http://localhost:8000 |
+| API Docs (Swagger) | http://localhost:8000/docs |
+| Health Check | http://localhost:8000/api/health |
+
+### 4. Upload a Document & Chat
+
+1. Open http://localhost:8000
+2. Drag and drop a PDF into the upload zone
+3. Start asking questions in the chat box
 
 ---
 
-### Option 2: Local Development
+## API Reference
 
-```bash
-# Create virtual environment
-python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Configure environment variables
-cp .env.example .env
-
-# Create data directories
-mkdir -p data/chroma data/uploads
-
-# Update .env paths
-# CHROMA_PERSIST_DIR=./data/chroma
-# UPLOAD_DIR=./data/uploads
-
-# Run server
-uvicorn app.main:app --reload --port 8000
-```
-
----
-
-## 📡 API Endpoints
-
-### Upload Document
-
-```bash
-curl -X POST http://localhost:8000/api/documents/upload \
-  -F "file=@your_document.pdf"
-```
-
-### Chat (QA)
-
-```bash
-curl -X POST http://localhost:8000/api/chat \
-  -H "Content-Type: application/json" \
-  -d '{
-    "query": "What are the key concepts mentioned in the document?",
-    "session_id": "user-001",
-    "enable_rewrite": true,
-    "top_k": 5
-  }'
-```
-
-### Streaming Chat
+### Streaming Chat (primary endpoint)
 
 ```bash
 curl -N -X POST http://localhost:8000/api/chat/stream \
   -H "Content-Type: application/json" \
   -d '{
-    "query": "Explain this technical solution in detail",
-    "session_id": "user-001"
+    "query": "What is the main risk of investing in USD bonds?",
+    "session_id": "session-001",
+    "user_id": "user-001",
+    "top_k": 5,
+    "enable_rewrite": true
   }'
 ```
 
-### Evaluate Answer Quality
+SSE event stream:
+
+```
+data: {"event":"meta","sources":[...],"rewritten_query":"..."}
+
+data: {"event":"token","text":"The main"}
+data: {"event":"token","text":" risk..."}
+
+data: {"event":"done","timing":{"preprocess_ms":1680,"recall_ms":565,"rerank_ms":3437,"ttft_ms":7013,"total_ms":12629}}
+```
+
+### Non-streaming Chat
 
 ```bash
-curl -X POST http://localhost:8000/api/eval \
+curl -X POST http://localhost:8000/api/chat \
   -H "Content-Type: application/json" \
-  -d '{
-    "query": "What is a Transformer model?",
-    "answer": "A Transformer is a neural network architecture based on attention...",
-    "contexts": ["...retrieved document chunks..."],
-    "ground_truth": "...reference answer (optional)..."
-  }'
+  -d '{"query": "Summarize the document", "session_id": "session-001"}'
+```
+
+### Document Upload
+
+```bash
+curl -X POST http://localhost:8000/api/documents/upload \
+  -F "file=@report.pdf"
 ```
 
 ### Session Management
 
 ```bash
-# Get history
-curl http://localhost:8000/api/chat/history/user-001
+# Retrieve history
+curl http://localhost:8000/api/chat/history/session-001
 
-# Clear history
-curl -X DELETE http://localhost:8000/api/chat/history/user-001
+# Clear session
+curl -X DELETE http://localhost:8000/api/chat/history/session-001
 ```
+
+### User Memory
+
+```bash
+# View extracted memories
+curl http://localhost:8000/api/users/user-001/memory
+
+# Delete all memories for a user
+curl -X DELETE http://localhost:8000/api/users/user-001/memory
+```
+
+### Evaluation
+
+```bash
+curl -X POST http://localhost:8000/api/eval \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "What is the credit risk?",
+    "answer": "Credit risk refers to...",
+    "contexts": ["...retrieved chunks..."]
+  }'
+```
+
+Response: `{"faithfulness": 0.9, "answer_relevancy": 1.0, "context_precision": 0.8, "overall_score": 0.9}`
 
 ---
 
-## 🧠 RRF Algorithm
+## Retrieval Pipeline
+
+### Parent-Child Chunking
+
+```
+PDF
+ ↓
+Parent Chunks (512 chars, overlap 64)   ← stored in ParentStore (JSON)
+ ↓
+Child Chunks  (150 chars, overlap 30)   ← indexed in ChromaDB + BM25
+```
+
+Child chunks produce precise embeddings; parent chunks give the LLM richer context.
+
+### RRF Fusion
 
 ```
 RRF(d) = Σᵢ  wᵢ / (k + rankᵢ(d))
 
-Where:
-  d      = document
-  wᵢ     = weight of retriever i (default: vector:BM25 = 0.6:0.4)
-  k      = smoothing constant (default: 60)
-  rankᵢ  = rank of document in retriever i
+vector_weight = 0.6,  bm25_weight = 0.4,  k = 60
+recall_k = top_k × 2  (10 per path → ~16 candidates after dedup)
+```
 
-Pipeline:
-  Query → [Vector Search top-15]  ──┐
-                                    ├─→ RRF Fusion → top-5 results
-  Query → [BM25 Search top-15] ─────┘
+### Full Retrieval Flow
+
+```
+Query
+ ├─ asyncio.gather ─┬─ VectorStore.query(child, top=10)
+ │                  └─ BM25Store.query(child, top=10)
+ ↓
+RRF Fusion (~16 candidates)
+ ↓
+CrossEncoder Rerank → top_k results
+ ↓
+Score Filter (≥ 0.15)
+ ↓
+Parent Expansion (child_id → parent content)
+ ↓
+Context assembled for LLM
 ```
 
 ---
 
-## 🔄 Query Rewriting Pipeline
+## Memory System
 
 ```
-User: "What are its advantages?"
-History: [User: What is RAG? Assistant: RAG is...]
+Every 3 conversation turns:
+  LLM extracts 1–3 facts → stored in ChromaDB `memories` collection
 
-        ↓ LLM rewriting
+Every 15 turns:
+  LLM compresses recent history → summary stored in Redis + ChromaDB
 
-Rewritten:
-"What are the main advantages of RAG (Retrieval-Augmented Generation)?"
+At query time:
+  Top-3 semantically similar memories injected into system prompt
+```
 
-        ↓ Retrieval
+All memory is isolated by `user_id`. Memories persist indefinitely in the ChromaDB volume; session history expires after 7 days in Redis.
 
-Sub-queries:
-["RAG advantages", "benefits of retrieval-augmented generation", "RAG vs fine-tuning"]
+---
+
+## Performance
+
+Results measured on the same query ("境内资金指的是什么") before and after optimization:
+
+| Metric | Before | After |
+|---|---|---|
+| Cold start | 142 s | **20 s** |
+| Conversational query latency | ~15 s | **~3 s** |
+| BM25 recall (Chinese query) | 0 | **10–15** |
+| Reranker top_score | 0.005 | **0.84** |
+| Rerank candidates | 25 | **16** |
+| Rerank latency | 5.4 s | **3.4 s** |
+| RAG TTFT | 9.6 s | **7.0 s** |
+| RAG total latency | 13.5 s | **12.6 s** |
+
+See [`docs/rag-optimization-en.md`](docs/rag-optimization-en.md) for the full optimization case study.
+
+---
+
+## Configuration
+
+Key settings in `.env` (all have defaults):
+
+```env
+# LLM
+OPENAI_API_KEY=
+OPENAI_BASE_URL=https://api.openai.com/v1
+LLM_MODEL=gpt-4o-mini
+
+# Retrieval
+TOP_K=5
+RRF_K=60
+VECTOR_WEIGHT=0.6
+BM25_WEIGHT=0.4
+ENABLE_RERANKER=true
+RERANKER_MODEL=BAAI/bge-reranker-base
+
+# Chunking
+CHUNK_SIZE=512
+CHUNK_OVERLAP=64
+CHILD_CHUNK_SIZE=150
+CHILD_CHUNK_OVERLAP=30
+ENABLE_PARENT_CHILD=true
+
+# Memory & Session
+REDIS_URL=redis://redis:6379
+SESSION_TTL=604800          # 7 days
+MEMORY_FACT_EXTRACT_EVERY=3
+MEMORY_COMPRESS_AFTER=15
+ENABLE_USER_MEMORY=true
 ```
 
 ---
 
-## 📊 Evaluation Metrics
+## Tech Stack
 
-| Metric                | Meaning                                      | Method                                   |
-| --------------------- | -------------------------------------------- | ---------------------------------------- |
-| **Faithfulness**      | Is the answer grounded in retrieved context? | LLM-as-Judge                             |
-| **Answer Relevance**  | Does the answer address the question?        | LLM-as-Judge                             |
-| **Context Precision** | Are retrieved documents useful?              | LLM-as-Judge                             |
-| **Context Recall**    | Is necessary info retrieved?                 | Keyword coverage (requires ground truth) |
-| **Overall Score**     | Aggregated metric                            | Weighted average                         |
-
-
----
-
-## 🛠 Tech Stack
-
-* **Backend**: FastAPI + Uvicorn
-* **Vector Store**: ChromaDB (persistent)
-* **Sparse Retrieval**: rank-bm25 + jieba
-* **Embedding**: paraphrase-multilingual-MiniLM-L12-v2
-* **PDF Parsing**: PyMuPDF
-* **LLM**: Anthropic Claude / OpenAI
-* **Containerization**: Docker + Docker Compose
-
-
+| Layer | Technology |
+|---|---|
+| Backend | FastAPI · Uvicorn · asyncio |
+| Vector Store | ChromaDB (persistent) |
+| Sparse Retrieval | rank-bm25 · jieba |
+| Embedding | paraphrase-multilingual-MiniLM-L12-v2 |
+| Reranker | BAAI/bge-reranker-base (CrossEncoder) |
+| Session & Cache | Redis 7 (AOF persistence) + in-memory fallback |
+| PDF Parsing | PyMuPDF |
+| LLM | OpenAI API (gpt-4o / gpt-4o-mini) |
+| Frontend | Vanilla JS · SSE · ChatGPT-style UI |
+| Containerization | Docker · Docker Compose |
