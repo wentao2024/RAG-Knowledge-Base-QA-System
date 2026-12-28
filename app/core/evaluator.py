@@ -3,21 +3,11 @@ RAG evaluation module: faithfulness, answer relevancy, and context precision.
 Three LLM evaluations run in parallel (Semaphore controls concurrency to avoid rate limits).
 """
 import asyncio
-import re
 from typing import List, Optional
 from loguru import logger
+from app.core.eval_utils import extract_score
 from app.core.llm_client import LLMClient
 from app.models.schemas import EvalResponse
-
-
-def _extract_score(text: str) -> float:
-    """Extract a 0-1 numeric score from LLM output."""
-    text = text.strip()
-    match = re.search(r"(\d+\.?\d*)", text)
-    if match:
-        score = float(match.group(1))
-        return min(max(score, 0.0), 1.0)
-    return 0.5
 
 
 FAITHFULNESS_PROMPT = """Evaluate how faithfully the following answer reflects the reference documents.
@@ -67,16 +57,6 @@ Scoring criteria (are the documents useful for answering the question?):
 - 0.0: No documents are relevant
 
 Return only a decimal between 0 and 1. No other content."""
-
-
-def _extract_score(text: str) -> float:
-    """Extract a numeric score from LLM output."""
-    text = text.strip()
-    match = re.search(r"(\d+\.?\d*)", text)
-    if match:
-        score = float(match.group(1))
-        return min(max(score, 0.0), 1.0)
-    return 0.5
 
 
 class RAGEvaluator:
@@ -138,7 +118,7 @@ class RAGEvaluator:
                 max_tokens=10,
                 temperature=0,
             )
-            return _extract_score(resp)
+            return extract_score(resp)
         except Exception as e:
             logger.warning(f"Faithfulness evaluation failed: {e}")
             return 0.5
@@ -151,7 +131,7 @@ class RAGEvaluator:
                 max_tokens=10,
                 temperature=0,
             )
-            return _extract_score(resp)
+            return extract_score(resp)
         except Exception as e:
             logger.warning(f"Relevancy evaluation failed: {e}")
             return 0.5
@@ -166,7 +146,7 @@ class RAGEvaluator:
                 max_tokens=10,
                 temperature=0,
             )
-            return _extract_score(resp)
+            return extract_score(resp)
         except Exception as e:
             logger.warning(f"Context precision evaluation failed: {e}")
             return 0.5
@@ -177,8 +157,7 @@ class RAGEvaluator:
         """Simple keyword-coverage-based recall estimate."""
         try:
             import jieba
-            gt_tokens = set(jieba.lcut(ground_truth))
-            gt_tokens = {t for t in gt_tokens if len(t) > 1}
+            gt_tokens = {t for t in jieba.lcut(ground_truth.lower()) if len(t) > 1}
             ctx_text = contexts.lower()
             if not gt_tokens:
                 return 0.5

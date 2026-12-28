@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
 from loguru import logger
 
+from app.config import settings
 from app.models.schemas import (
     ChatRequest,
     ChatResponse,
@@ -39,7 +40,6 @@ def get_components():
     global _session_manager, _memory_store, _memory_manager, _analyzer
 
     if _retriever is None:
-        from app.config import settings
         _retriever = HybridRetriever()
         _generator = RAGGenerator()
         _evaluator = RAGEvaluator()
@@ -55,9 +55,29 @@ def _get_session_mgr():
     """Lightweight getter — only initialises the session manager, not the heavy ML components."""
     global _session_manager
     if _session_manager is None:
-        from app.config import settings
         _session_manager = RedisSessionManager(settings.redis_url, ttl=settings.session_ttl)
     return _session_manager
+
+
+async def _preprocess(req: ChatRequest, session_mgr, memory_store, analyzer):
+    """Returns (history, memories, user_summary, analysis)."""
+    # The analyzer resolves references such as "its advantages" from the history, so load that first.
+    history = await asyncio.to_thread(session_mgr.get_history, req.session_id)
+    user_id = req.effective_user_id
+    memories, user_summary, analysis = await asyncio.gather(
+        asyncio.to_thread(memory_store.retrieve, user_id, req.query),
+        asyncio.to_thread(session_mgr.get_user_summary, user_id),
+        analyzer.analyze(req.query, history, req.enable_rewrite),
+    )
+    return history, memories, user_summary, analysis
+
+
+def _drop_irrelevant(docs: list) -> list:
+    """
+    Drop documents the reranker scored as irrelevant.
+    RRF scores depend on rank only and never exceed about 0.016, so without a reranker nothing is dropped.
+    """
+    return [d for d in docs if d.get("rerank_score", 1.0) >= settings.min_rerank_score]
 
 
 @router.post("", response_model=ChatResponse)
@@ -73,15 +93,8 @@ async def chat(req: ChatRequest):
     session_id = req.session_id
     user_id = req.effective_user_id
 
-    # ── 1. Load history + memory, AND analyze query — all in parallel ─────────
-    (history, memories, user_summary), analysis = await asyncio.gather(
-        asyncio.gather(
-            asyncio.to_thread(session_mgr.get_history, session_id),
-            asyncio.to_thread(memory_store.retrieve, user_id, req.query),
-            asyncio.to_thread(session_mgr.get_user_summary, user_id),
-        ),
-        analyzer.analyze(req.query, None, req.enable_rewrite),
-    )
+    # ── 1. Load history, then memory + query analysis in parallel ─────────────
+    history, memories, user_summary, analysis = await _preprocess(req, session_mgr, memory_store, analyzer)
 
     intent = analysis["intent"]
     rewritten_query = analysis["rewritten"] or req.query
@@ -108,7 +121,7 @@ async def chat(req: ChatRequest):
     except Exception as e:
         logger.error(f"Retrieval failed: {e}")
         retrieved, retrieve_timing = [], {}
-    retrieved = [d for d in retrieved if d.get("score", 0.0) >= 0.15]
+    retrieved = _drop_irrelevant(retrieved)
 
     sources = [
         SourceChunk(
@@ -135,7 +148,6 @@ async def chat(req: ChatRequest):
     session_mgr.add_turn(session_id, req.query, answer)
     session_mgr.register_session_for_user(user_id, session_id)
     user_total_turns = session_mgr.get_user_total_turns(user_id)
-    from app.config import settings
     if settings.enable_user_memory:
         asyncio.create_task(
             memory_mgr.process_turn_async(user_id, session_id, req.query, answer, user_total_turns))
@@ -160,15 +172,8 @@ async def chat_stream(req: ChatRequest):
     session_id = req.session_id
     user_id = req.effective_user_id
 
-    # ── 1. Load history + memory, AND analyze query — all in parallel ─────────
-    (history, memories, user_summary), analysis = await asyncio.gather(
-        asyncio.gather(
-            asyncio.to_thread(session_mgr.get_history, session_id),
-            asyncio.to_thread(memory_store.retrieve, user_id, req.query),
-            asyncio.to_thread(session_mgr.get_user_summary, user_id),
-        ),
-        analyzer.analyze(req.query, None, req.enable_rewrite),
-    )
+    # ── 1. Load history, then memory + query analysis in parallel ─────────────
+    history, memories, user_summary, analysis = await _preprocess(req, session_mgr, memory_store, analyzer)
 
     intent = analysis["intent"]
     rewritten_query = analysis["rewritten"] or req.query
@@ -214,7 +219,7 @@ async def chat_stream(req: ChatRequest):
     except Exception as e:
         logger.error(f"Retrieval failed: {e}")
         retrieved, retrieve_timing = [], {}
-    retrieved = [d for d in retrieved if d.get("score", 0.0) >= 0.15]
+    retrieved = _drop_irrelevant(retrieved)
     t_retrieve_done = time.perf_counter()
 
     async def rag_gen():
@@ -244,7 +249,6 @@ async def chat_stream(req: ChatRequest):
             session_mgr.add_turn(session_id, req.query, full)
             session_mgr.register_session_for_user(user_id, session_id)
             user_total_turns = session_mgr.get_user_total_turns(user_id)
-            from app.config import settings
             if settings.enable_user_memory:
                 asyncio.create_task(
                     memory_mgr.process_turn_async(user_id, session_id, req.query, full, user_total_turns))

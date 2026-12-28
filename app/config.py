@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     vector_weight: float = 0.6
     enable_reranker: bool = True
     reranker_model: str = "BAAI/bge-reranker-base"
+    min_rerank_score: float = 0.15      # drop documents the reranker scores below this (0-1)
 
     # Chunking — parent chunk (large chunk fed to the LLM)
     chunk_size: int = 512
