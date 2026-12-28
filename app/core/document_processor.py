@@ -9,6 +9,15 @@ import fitz  # PyMuPDF
 from loguru import logger
 from app.config import settings
 
+# CJK characters and full-width punctuation: these scripts put no space between words.
+_CJK = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]")
+
+
+def _join_wrapped_line(match: re.Match) -> str:
+    """Replacement for a mid-paragraph line break: a space, unless the text needs none."""
+    before, after = match.string[match.start() - 1], match.string[match.end()]
+    return "" if after.isspace() or _CJK.match(before) or _CJK.match(after) else " "
+
 
 class Chunk:
     def __init__(self, content: str, metadata: Dict[str, Any]):
@@ -58,10 +67,12 @@ class DocumentProcessor:
         """Clean raw text extracted from a PDF."""
         # Remove common header/footer patterns (page numbers, etc.)
         text = re.sub(r"\n(\d+)\n", "\n", text)
+        # Strip trailing spaces, so a whitespace-only line still counts as a paragraph break
+        text = re.sub(r"[^\S\n]+\n", "\n", text)
         # Merge hyphenated line breaks (English)
         text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)
         # Remove mid-paragraph line breaks
-        text = re.sub(r"(?<=[^\n])\n(?=[^\n])", "", text)
+        text = re.sub(r"(?<=[^\n])\n(?=[^\n])", _join_wrapped_line, text)
         # Collapse multiple blank lines into one
         text = re.sub(r"\n{3,}", "\n\n", text)
         # Remove special control characters
@@ -147,6 +158,8 @@ class DocumentProcessor:
         while start < len(text):
             end = min(start + self.chunk_size, len(text))
             chunks.append(text[start:end])
+            if end == len(text):
+                break
             start += self.chunk_size - self.chunk_overlap
         return chunks
 
